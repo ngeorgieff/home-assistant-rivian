@@ -125,7 +125,7 @@ class RivianDataUpdateCoordinator(DataUpdateCoordinator[T], Generic[T], ABC):
 class ChargingCoordinator(RivianDataUpdateCoordinator[dict[str, Any]]):
     """Charging data update coordinator for Rivian."""
 
-    key = "getLiveSessionData"
+    key = "getLiveSessionHistory"
     _unplugged_interval = 15 * 60  # 15 minutes
     _plugged_interval = 30  # 30 seconds
     _update_interval_seconds = _unplugged_interval  # 15 minutes
@@ -142,9 +142,61 @@ class ChargingCoordinator(RivianDataUpdateCoordinator[dict[str, Any]]):
         self.vehicle_id = vehicle_id
 
     async def _fetch_data(self) -> ClientResponse:
-        """Fetch the data."""
-        return await self.api.get_live_charging_session(
-            vin=self.vehicle_id, properties=CHARGING_API_FIELDS
+        """Fetch the data.
+
+        Bypasses the library's get_live_charging_session() which uses the
+        deprecated getLiveSessionData query. Uses getLiveSessionHistory instead.
+        """
+        import aiohttp
+        import uuid
+
+        url = "https://rivian.com/api/gql/chrg/user/graphql"
+        headers = {
+            "User-Agent": "RivianApp/707 CFNetwork/1237 Darwin/20.4.0",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Apollographql-Client-Name": "com.rivian.ios.consumer-apollo-ios",
+            "U-Sess": self.api._user_session_token,
+            "dc-cid": f"m-ios-{uuid.uuid4()}",
+        }
+
+        value_record_keys = {
+            "current",
+            "currentMiles",
+            "kilometersChargedPerHour",
+            "power",
+            "rangeAddedThisSession",
+            "soc",
+            "timeRemaining",
+            "totalChargedEnergy",
+            "vehicleChargerState",
+        }
+        value_record_template = "{ __typename value updatedAt }"
+        fragment = " ".join(
+            f"{p} {value_record_template if p in value_record_keys else ''}"
+            for p in CHARGING_API_FIELDS
+        )
+        graphql_query = f"""
+            query getLiveSessionHistory($vehicleId: ID!) {{
+                getLiveSessionHistory(vehicleId: $vehicleId) {{
+                    __typename
+                    {fragment}
+                }}
+            }}"""
+
+        graphql_json = {
+            "operationName": "getLiveSessionHistory",
+            "query": graphql_query,
+            "variables": {"vehicleId": self.vehicle_id},
+        }
+
+        # Use the library's internal session for the request
+        if self.api._session is None:
+            self.api._session = aiohttp.ClientSession()
+            self.api._close_session = True
+
+        return await self.api._session.request(
+            "POST", url, json=graphql_json, headers=headers
         )
 
     def adjust_update_interval(self, is_plugged_in: bool) -> None:
